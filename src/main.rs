@@ -124,6 +124,10 @@ enum Commands {
         /// 是否保留加密文件（默认删除加密文件）
         #[arg(short, long)]
         keep: bool,
+
+        /// 快速模式兼容参数（解密会自动识别文件格式，无需手动指定）
+        #[arg(short = 'F', long)]
+        fast: bool,
     },
 
     /// 列出加密文件信息
@@ -176,7 +180,9 @@ fn main() -> Result<()> {
     match &cli.command {
         Some(Commands::Init { save_to_keyring }) => handle_init(*save_to_keyring),
         Some(Commands::Encrypt { path, keep, fast }) => handle_encrypt(path, *keep, *fast, &cli),
-        Some(Commands::Decrypt { path, keep }) => handle_decrypt(path, *keep, &cli),
+        Some(Commands::Decrypt { path, keep, fast }) => {
+            handle_decrypt(path, *keep, *fast, &cli)
+        }
         Some(Commands::List {
             path,
             show_original,
@@ -329,6 +335,22 @@ fn read_password(cli: &Cli, prompt: &str) -> Result<Zeroizing<String>> {
 
 /// 验证密码并获取密钥
 fn get_key_from_password(cli: &Cli) -> Result<[u8; 32]> {
+    let config = Config::load().unwrap_or_default();
+    get_key_from_password_with_params(
+        cli,
+        config.core.argon2_m_cost,
+        config.core.argon2_t_cost,
+        config.core.argon2_p_cost,
+    )
+}
+
+/// 验证密码并使用指定的 Argon2id 参数派生密钥
+fn get_key_from_password_with_params(
+    cli: &Cli,
+    m_cost: u32,
+    t_cost: u32,
+    p_cost: u32,
+) -> Result<[u8; 32]> {
     let password = read_password(cli, "请输入密码")?;
 
     // 加载配置和盐值
@@ -355,9 +377,9 @@ fn get_key_from_password(cli: &Cli) -> Result<[u8; 32]> {
     let key = crate::crypto::CryptoManager::derive_key_from_password(
         &password,
         &salt,
-        config.core.argon2_m_cost,
-        config.core.argon2_t_cost,
-        config.core.argon2_p_cost,
+        m_cost,
+        t_cost,
+        p_cost,
     )?;
     Ok(key)
 }
@@ -409,7 +431,12 @@ fn handle_encrypt(
 }
 
 /// 处理解密命令
-fn handle_decrypt(path: &std::path::Path, keep_encrypted: bool, cli: &Cli) -> Result<()> {
+fn handle_decrypt(
+    path: &std::path::Path,
+    keep_encrypted: bool,
+    _fast: bool,
+    cli: &Cli,
+) -> Result<()> {
     println!("🔓 开始解密: {}", path.display());
 
     // 检查路径是否存在
@@ -423,8 +450,27 @@ fn handle_decrypt(path: &std::path::Path, keep_encrypted: bool, cli: &Cli) -> Re
     // 加载配置
     let config = Config::load().unwrap_or_default();
 
+    // 单文件解密时优先使用文件头中记录的 Argon2id 参数（V4+），
+    // 这样即便之后修改了配置中的 Argon2 参数也能正确解密。
+    let (m_cost, t_cost, p_cost) = if path.is_file() {
+        crate::crypto::CryptoManager::get_header_argon2_params(path)
+            .ok()
+            .flatten()
+            .unwrap_or((
+                config.core.argon2_m_cost,
+                config.core.argon2_t_cost,
+                config.core.argon2_p_cost,
+            ))
+    } else {
+        (
+            config.core.argon2_m_cost,
+            config.core.argon2_t_cost,
+            config.core.argon2_p_cost,
+        )
+    };
+
     // 从密码获取密钥
-    let key = get_key_from_password(cli)?;
+    let key = get_key_from_password_with_params(cli, m_cost, t_cost, p_cost)?;
 
     // 执行解密
     FileOps::decrypt_path_with_config(path, &key, keep_encrypted, &config)?;

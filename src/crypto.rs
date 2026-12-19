@@ -402,13 +402,19 @@ impl CryptoManager {
 
         match file.read_exact(&mut magic) {
             Ok(_) => {
-                if magic == MAGIC_BYTES {
+                if magic == MAGIC_BYTES || magic == [0x4C, 0x45, 0x4F, 0x32] {
                     // 读取版本号
                     let mut version = [0u8; 1];
-                    file.read_exact(&mut version)?;
-                    Ok(version[0])
+                    if file.read_exact(&mut version).is_ok()
+                        && (2..=FILE_VERSION).contains(&version[0])
+                    {
+                        Ok(version[0])
+                    } else {
+                        // 无头旧格式（或 --fast 旧文件）的随机 nonce 恰好以魔术字节开头
+                        Ok(1)
+                    }
                 } else {
-                    // 旧版文件（无魔术字节）
+                    // 旧版文件（无魔术字节，例如旧 --fast 格式）
                     Ok(1)
                 }
             }
@@ -416,6 +422,39 @@ impl CryptoManager {
                 // 文件太小或读取失败，假设是旧版
                 Ok(1)
             }
+        }
+    }
+
+    /// 根据加密文件名推断解密后的输出路径。
+    /// 同时正确处理相对路径（例如 `sub/1.txt.leo` -> `sub/1.txt`）。
+    fn inferred_output_path(input_path: &std::path::Path) -> PathBuf {
+        let file_name = input_path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "decrypted".to_string());
+
+        let output_filename = match file_name.strip_suffix(".leo") {
+            Some(stripped) if !stripped.is_empty() => stripped.to_string(),
+            _ => format!("{}_decrypted", file_name),
+        };
+
+        match input_path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.join(&output_filename),
+            _ => PathBuf::from(&output_filename),
+        }
+    }
+
+    /// 读取文件头中记录的 Argon2id 参数（仅 V4 及以上存在）
+    pub fn get_header_argon2_params(
+        file_path: &std::path::Path,
+    ) -> Result<Option<(u32, u32, u32)>> {
+        let version = Self::detect_file_version(file_path)?;
+        if version >= 4 {
+            let mut file = fs::File::open(file_path)?;
+            let header = FileHeader::read(&mut file)?;
+            Ok(Some((header.m_cost, header.t_cost, header.p_cost)))
+        } else {
+            Ok(None)
         }
     }
 
@@ -451,11 +490,23 @@ impl CryptoManager {
                 BufWriter::with_capacity(IO_BUFFER_SIZE, fs::File::create(&tmp_path)?);
 
             if preserve_filename {
-                // 保留文件名：旧版兼容模式
-                let mut data = Vec::new();
-                input_file.read_to_end(&mut data)?;
-                let encrypted_data = Self::encrypt_data(&data, key)?;
-                tmp_file.write_all(&encrypted_data)?;
+                // 快速模式：不存储原文件名，但使用 V4 流式格式
+                // filename_metadata_len = 0 表示原文件名由 `.leo` 后缀推断
+                let config = crate::config::Config::load().unwrap_or_default();
+                let header = FileHeader::new(
+                    0,
+                    true,
+                    config.core.argon2_m_cost,
+                    config.core.argon2_t_cost,
+                    config.core.argon2_p_cost,
+                );
+                let aad = header.to_aad();
+
+                let mut header_buf = Vec::new();
+                header.write_to_buffer(&mut header_buf)?;
+                tmp_file.write_all(&header_buf)?;
+
+                Self::encrypt_stream(&mut input_file, &mut tmp_file, key, &aad)?;
             } else {
                 // 加密文件名：使用新版流式格式 (V3)
                 let encrypted_filename = Self::encrypt_filename(&original_filename, key)?;
@@ -520,19 +571,8 @@ impl CryptoManager {
 
                 let decrypted_data = Self::decrypt_data(&encrypted_data, key)?;
 
-                // 从文件名推断原文件名
-                let input_str = input_path.to_string_lossy();
-                let output_filename = if let Some(stripped) = input_str.strip_suffix(".leo") {
-                    stripped.to_string()
-                } else {
-                    format!("{}_decrypted", input_str)
-                };
-
-                let output_path = if let Some(parent) = input_path.parent() {
-                    parent.join(&output_filename)
-                } else {
-                    PathBuf::from(&output_filename)
-                };
+                // 从文件名推断原文件名（修复相对路径被重复拼接的问题）
+                let output_path = Self::inferred_output_path(input_path);
 
                 fs::write(&output_path, &decrypted_data)?;
 
@@ -549,13 +589,19 @@ impl CryptoManager {
                 Ok(output_path)
             }
             2 => {
-                // V2 版本：非流式，加密文件名
+                // V2 版本：非流式，加密文件名（metadata_len=0 时从文件名推断）
                 let header = FileHeader::read(&mut input_file)?;
 
-                let mut encrypted_filename = vec![0u8; header.filename_metadata_len as usize];
-                input_file.read_exact(&mut encrypted_filename)?;
-
-                let original_filename = Self::decrypt_filename(&encrypted_filename, key)?;
+                let original_filename = if header.filename_metadata_len == 0 {
+                    Self::inferred_output_path(input_path)
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| "decrypted".to_string())
+                } else {
+                    let mut encrypted_filename = vec![0u8; header.filename_metadata_len as usize];
+                    input_file.read_exact(&mut encrypted_filename)?;
+                    Self::decrypt_filename(&encrypted_filename, key)?
+                };
 
                 let mut encrypted_data = Vec::new();
                 input_file.read_to_end(&mut encrypted_data)?;
@@ -587,16 +633,21 @@ impl CryptoManager {
                 let header = FileHeader::read(&mut input_file)?;
                 let aad = header.to_aad();
 
-                // 读取并解密文件名
-                let mut encrypted_filename = vec![0u8; header.filename_metadata_len as usize];
-                input_file.read_exact(&mut encrypted_filename)?;
-                let original_filename = Self::decrypt_filename(&encrypted_filename, key)?;
-
-                // 创建临时输出文件
-                let output_path = if let Some(parent) = input_path.parent() {
-                    parent.join(&original_filename)
+                // metadata_len = 0：快速模式，原文件名由 `.leo` 后缀推断
+                let output_path = if header.filename_metadata_len == 0 {
+                    Self::inferred_output_path(input_path)
                 } else {
-                    PathBuf::from(&original_filename)
+                    // 读取并解密文件名
+                    let mut encrypted_filename = vec![0u8; header.filename_metadata_len as usize];
+                    input_file.read_exact(&mut encrypted_filename)?;
+                    let original_filename = Self::decrypt_filename(&encrypted_filename, key)?;
+
+                    match input_path.parent() {
+                        Some(parent) if !parent.as_os_str().is_empty() => {
+                            parent.join(&original_filename)
+                        }
+                        _ => PathBuf::from(&original_filename),
+                    }
                 };
                 let tmp_path = output_path.with_extension("tmp");
 
@@ -622,7 +673,8 @@ impl CryptoManager {
                 fs::rename(&tmp_path, &output_path)?;
 
                 println!(
-                    "✅ 解密完成 (V3): {} -> {}",
+                    "✅ 解密完成 (V{}): {} -> {}",
+                    version,
                     input_path.display(),
                     output_path.display()
                 );
@@ -809,7 +861,16 @@ impl CryptoManager {
                 let mut file = fs::File::open(file_path)?;
                 let header = FileHeader::read(&mut file)?;
 
-                if let Some(key) = key {
+                if header.filename_metadata_len == 0 {
+                    // 快速模式：文件名未加密，直接从 `.leo` 后缀推断
+                    original_filename = Some(
+                        Self::inferred_output_path(file_path)
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_else(|| "[未知]".to_string()),
+                    );
+                    decryptable = key.is_some();
+                } else if let Some(key) = key {
                     let mut encrypted_filename = vec![0u8; header.filename_metadata_len as usize];
                     file.read_exact(&mut encrypted_filename)?;
 
@@ -845,5 +906,70 @@ impl CryptoManager {
             modified,
             decryptable,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    const TEST_KEY: [u8; KEY_SIZE] = [7u8; KEY_SIZE];
+
+    #[test]
+    fn inferred_output_path_handles_relative_subdir() {
+        assert_eq!(
+            CryptoManager::inferred_output_path(Path::new("sub/1.txt.leo")),
+            PathBuf::from("sub/1.txt")
+        );
+        assert_eq!(
+            CryptoManager::inferred_output_path(Path::new("1.txt.leo")),
+            PathBuf::from("1.txt")
+        );
+        assert_eq!(
+            CryptoManager::inferred_output_path(Path::new("/tmp/a/1.txt.leo")),
+            PathBuf::from("/tmp/a/1.txt")
+        );
+        assert_eq!(
+            CryptoManager::inferred_output_path(Path::new("sub/noext")),
+            PathBuf::from("sub/noext_decrypted")
+        );
+    }
+
+    #[test]
+    fn decrypt_legacy_fast_format() {
+        let dir = tempfile::tempdir().unwrap();
+        let enc_path = dir.path().join("1.txt.leo");
+        let encrypted = CryptoManager::encrypt_data(b"legacy fast content", &TEST_KEY).unwrap();
+        fs::write(&enc_path, encrypted).unwrap();
+
+        assert_eq!(
+            CryptoManager::detect_file_version(&enc_path).unwrap(),
+            1
+        );
+
+        let out = CryptoManager::decrypt_file_v2(&enc_path, &TEST_KEY, true).unwrap();
+        assert_eq!(out, dir.path().join("1.txt"));
+        assert_eq!(fs::read(&out).unwrap(), b"legacy fast content");
+    }
+
+    #[test]
+    fn fast_mode_roundtrip_v4_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join("1.txt");
+        fs::write(&plain, b"new fast content").unwrap();
+
+        let enc = CryptoManager::encrypt_file_v2(&plain, &TEST_KEY, true, true).unwrap();
+        assert_eq!(enc, dir.path().join("1.txt.leo"));
+        assert_eq!(CryptoManager::detect_file_version(&enc).unwrap(), 4);
+
+        // 文件头应是 LEO3 + version 4 + filename_metadata_len = 0
+        let raw = fs::read(&enc).unwrap();
+        assert_eq!(&raw[..4], &MAGIC_BYTES);
+        assert_eq!(raw[4], FILE_VERSION);
+        assert_eq!(u32::from_le_bytes(raw[5..9].try_into().unwrap()), 0);
+
+        let out = CryptoManager::decrypt_file_v2(&enc, &TEST_KEY, true).unwrap();
+        assert_eq!(fs::read(&out).unwrap(), b"new fast content");
     }
 }
